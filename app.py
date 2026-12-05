@@ -83,8 +83,7 @@ CSS = """
 
 .stApp{
   background:
-    radial-gradient(800px 800px at 2% -8%, rgba(91,140,255,.30), rgba(91,140,255,0) 68%),
-    radial-gradient(700px 700px at 92% 45%, rgba(94,234,212,.15), rgba(94,234,212,0) 68%),
+    radial-gradient(800px 800px at 2% -8%, rgba(91,140,255,.10), rgba(91,140,255,0) 68%),
     #060A14;
   color:#EAF0FA; font-family:'Inter',system-ui,sans-serif;
 }
@@ -94,12 +93,12 @@ p{margin:0}
 
 /* ---------- generic building blocks ---------- */
 .glass{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);border-radius:18px;box-sizing:border-box;}
-.card{background:linear-gradient(160deg,#10151f,#0c111b);border:1px solid rgba(255,255,255,.09);border-radius:20px;padding:22px 24px;box-sizing:border-box;}
+.card{background:#0e131d;border:1px solid rgba(255,255,255,.09);border-radius:20px;padding:22px 24px;box-sizing:border-box;}
 .muted{color:#8FA0BA}
 .lbl{font-size:13px;color:#8FA0BA}
 .row{display:flex;align-items:center}
 .col{display:flex;flex-direction:column}
-.gt{background:linear-gradient(135deg,#8FB0FF,#5EEAD4);-webkit-background-clip:text;background-clip:text;color:transparent}
+.gt{color:#8FB0FF}
 .ibox{width:44px;height:44px;border-radius:12px;background:rgba(108,147,255,.12);border:1px solid rgba(108,147,255,.30);
       display:flex;align-items:center;justify-content:center;color:#5EEAD4;flex-shrink:0}
 .chip{display:inline-block;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
@@ -113,7 +112,7 @@ p{margin:0}
 /* ---------- streamlit buttons ---------- */
 .stButton>button{border-radius:12px;font-weight:600;font-size:15px;padding:.7rem 1.4rem;font-family:'Inter',sans-serif;transition:.15s;}
 .stButton>button[kind="primary"], .stButton>button[data-testid="stBaseButton-primary"]{
-  background:linear-gradient(135deg,#6C93FF,#5EEAD4) !important;color:#06101A !important;border:0 !important;}
+  background:#6C93FF !important;color:#06101A !important;border:0 !important;}
 .stButton>button[kind="primary"]:hover{filter:brightness(1.08);transform:translateY(-1px)}
 .stButton>button[kind="secondary"], .stButton>button[data-testid="stBaseButton-secondary"]{
   background:rgba(255,255,255,.03) !important;color:#EAF0FA !important;border:1px solid rgba(255,255,255,.2) !important;}
@@ -128,6 +127,18 @@ p{margin:0}
 .stApp [class*="st-key-view_"] .stButton>button{background:none !important;border:0 !important;color:#5EEAD4 !important;padding:.2rem 0 !important}
 .stApp [class*="st-key-view_"] .stButton>button p{font-size:14px !important}
 .stApp .st-key-view_emotion .stButton>button{color:#C4A8FF !important}
+/* poora card clickable: transparent button card ke upar */
+[class*="st-key-card_"]{position:relative}
+[class*="st-key-card_"] [class*="st-key-open_"]{position:absolute;inset:0;z-index:5;margin:0;width:100% !important}
+[class*="st-key-card_"] [class*="st-key-open_"] .stButton{height:100%;width:100%}
+.stApp [class*="st-key-card_"] [class*="st-key-open_"] .stButton>button{width:100%;height:100%;opacity:0;cursor:pointer;border-radius:20px}
+[class*="st-key-card_"]:hover .card, [class*="st-key-card_"]:hover .dashed{border-color:rgba(94,234,212,.45)}
+.card, .dashed{transition:border-color .15s}
+/* logo click */
+.st-key-logo{position:relative}
+.st-key-logo_btn{position:absolute;top:0;left:0;height:44px !important;z-index:5;margin:0}
+.st-key-logo_btn .stButton{height:44px;width:100%}
+.stApp .st-key-logo_btn .stButton>button{width:100%;height:44px;min-height:44px;opacity:0;cursor:pointer;padding:0}
 /* back link */
 .stApp .st-key-back .stButton>button{background:none !important;border:0 !important;color:#9FB0C9 !important;font-weight:400;padding:0 !important;justify-content:flex-start}
 .stApp .st-key-back .stButton>button:hover{color:#fff !important}
@@ -141,14 +152,14 @@ p{margin:0}
 
 /* upload dropzone */
 .st-key-drop{border:1.5px dashed rgba(108,147,255,.40);border-radius:22px;
-  background:radial-gradient(circle at 50% 35%, rgba(60,100,220,.18), rgba(10,14,28,.2) 60%);padding:34px 28px 24px !important;}
+  background:rgba(255,255,255,.02);padding:34px 28px 24px !important;}
 [data-testid="stFileUploader"] section{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.14);border-radius:14px;}
 [data-testid="stFileUploader"] small, [data-testid="stFileUploader"] span{color:#9FB0C9 !important}
 [data-testid="stFileUploader"] button{border-radius:10px}
 
 /* final call to action */
 .st-key-cta{border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:70px 20px 56px !important;
-  background:radial-gradient(circle at 50% 40%, rgba(40,70,160,.25), rgba(8,12,24,.9) 70%);position:relative;overflow:hidden}
+  background:rgba(255,255,255,.02);position:relative;overflow:hidden}
 .st-key-cta .stButton{display:flex;justify-content:center}
 </style>
 """
@@ -183,9 +194,8 @@ def icon(name, size=18, color="currentColor"):
 
 
 def logo(size=38):
-    return (f'<svg width="{size}" height="{size}" viewBox="0 0 40 40"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">'
-            '<stop offset="0" stop-color="#6C93FF"/><stop offset="1" stop-color="#5EEAD4"/></linearGradient></defs>'
-            '<rect width="40" height="40" rx="11" fill="url(#lg)"/>'
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 40 40">'
+            '<rect width="40" height="40" rx="11" fill="#6C93FF"/>'
             '<g stroke="#06101A" stroke-width="2.4" stroke-linecap="round">'
             '<line x1="11" y1="17" x2="11" y2="23"/><line x1="16" y1="12" x2="16" y2="28"/>'
             '<line x1="21" y1="15" x2="21" y2="25"/><line x1="26" y1="9" x2="26" y2="31"/>'
@@ -264,7 +274,11 @@ def logo_header(title=False, button=None):
             txt = ('<div class="col" style="line-height:1.2"><b class="dsp" style="font-size:16px">'
                    'Multi-Layered Audio Deepfake Detection</b><span style="font-size:13px;color:#9FB0C9;font-weight:600">'
                    '&amp; Behavioral Intelligence Platform</span></div>')
-        H(f'<div class="row" style="gap:12px">{logo()}{txt}</div>')
+        w = 400 if title else 44
+        st.markdown(f"<style>.st-key-logo_btn{{width:{w}px}}</style>", unsafe_allow_html=True)
+        with st.container(key="logo"):
+            H(f'<div class="row" style="gap:12px">{logo()}{txt}</div>')
+            st.button(" ", key="logo_btn", on_click=go, args=("home",))
     with c2:
         if button:
             st.button("Analyze audio", type="primary", key="nav_analyze", on_click=go, args=("upload",),
@@ -357,12 +371,12 @@ def page_home():
     c1, c2, c3 = st.columns(3, gap="medium")
     steps = [
         ("01", "Upload a recording", "Choose one spoken audio file in English or Urdu.",
-         f'<div class="col" style="align-items:center;justify-content:center;height:100%"><div style="width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,#6C93FF,#5EEAD4);display:flex;align-items:center;justify-content:center;color:#06101A;margin-bottom:-22px;z-index:2">{icon("up", 22)}</div>'
+         f'<div class="col" style="align-items:center;justify-content:center;height:100%"><div style="width:44px;height:44px;border-radius:50%;background:#6C93FF;display:flex;align-items:center;justify-content:center;color:#06101A;margin-bottom:-22px;z-index:2">{icon("up", 22)}</div>'
          f'<div class="glass" style="width:62%;padding:26px 12px 10px;background:#0c1426">{wave_bars(18, 50, base="#5BC8F5", hl="#5BC8F5", seed=2)}<div class="muted" style="font-size:11px;text-align:center;margin-top:6px">voice_note.wav</div></div></div>'),
         ("02", "Four modules run together", "Spoken voice deepfake detection, liveness and replay, tampering, and emotion are analyzed in parallel.",
          '<div class="col" style="gap:14px;padding:22px 26px;justify-content:center;height:100%">'
          + "".join(f'<div class="row" style="gap:12px"><div class="ibox" style="width:26px;height:26px;border-radius:50%">{icon(m["icon"], 12)}</div>'
-                   f'<div class="bar" style="flex:1"><div style="width:{w}%;background:linear-gradient(90deg,#6C93FF,#5EEAD4)"></div></div></div>'
+                   f'<div class="bar" style="flex:1"><div style="width:{w}%;background:#6C93FF"></div></div></div>'
                    for m, w in zip(MODULES, [82, 64, 47, 71])) + "</div>"),
         ("03", "Read one report", "A risk level with confidence, the module that triggered it, and the evidence behind it.",
          '<div class="row" style="gap:26px;justify-content:center;height:100%"><div style="position:relative;width:80px;height:80px">'
@@ -376,7 +390,7 @@ def page_home():
         with c:
             H(f"""<div class="card" style="padding:0;overflow:hidden;min-height:370px">
                    <div style="height:170px;background:rgba(108,147,255,.06);border-bottom:1px solid rgba(255,255,255,.07)">{vis}</div>
-                   <div style="padding:22px 26px"><div class="dsp gt" style="font-size:40px;font-weight:700;background:linear-gradient(135deg,#8FB0FF,#8FB0FF);-webkit-background-clip:text;background-clip:text">{num}</div>
+                   <div style="padding:22px 26px"><div class="dsp" style="font-size:40px;font-weight:700;color:#8FB0FF">{num}</div>
                    <b class="dsp" style="font-size:21px;display:block;margin-top:8px">{ttl}</b>
                    <p class="muted" style="font-size:15px;line-height:24px;margin-top:10px">{txt}</p></div></div>""")
 
@@ -421,14 +435,15 @@ def page_home():
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="160" viewBox="0 0 1260 160">{bars}</svg>'
     from urllib.parse import quote
     st.markdown(
-        f"<style>.st-key-cta{{background-image:url(\"data:image/svg+xml;utf8,{quote(svg)}\"),"
-        "radial-gradient(circle at 50% 40%, rgba(40,70,160,.25), rgba(8,12,24,.9) 70%);"
-        "background-repeat:no-repeat;background-position:center;background-size:100% auto, cover}</style>",
+        f"<style>.st-key-cta{{background-image:url(\"data:image/svg+xml;utf8,{quote(svg)}\");"
+        "background-repeat:no-repeat;background-position:center;background-size:100% auto}</style>",
         unsafe_allow_html=True)
     with st.container(key="cta"):
         H("""<div style="text-align:center;position:relative"><h2 style="font-size:40px;font-weight:700">Check a recording now</h2>
              <p style="font-size:17px;color:#B7C4DA;margin:14px 0 26px">Upload an audio file and see the full report in seconds.</p></div>""")
-        st.button("Analyze audio", type="primary", key="cta_btn", on_click=go, args=("upload",))
+        _l, _m, _r = st.columns([2, 1, 2])
+        with _m:
+            st.button("Analyze audio", type="primary", key="cta_btn", on_click=go, args=("upload",), use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -528,9 +543,9 @@ def page_analyzing():
         with ph_left.container():
             H(f"""<div class="card col" style="align-items:center;padding:34px 28px">
               <div style="position:relative;width:210px;height:210px"><svg width="210" height="210" style="transform:rotate(-90deg)">
-              <defs><linearGradient id="rg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#6C93FF"/><stop offset="1" stop-color="#5EEAD4"/></linearGradient></defs>
+              
               <circle cx="105" cy="105" r="92" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="12"/>
-              <circle cx="105" cy="105" r="92" fill="none" stroke="url(#rg)" stroke-width="12" stroke-linecap="round" stroke-dasharray="{circ * p / 100:.1f} {circ:.1f}"/></svg>
+              <circle cx="105" cy="105" r="92" fill="none" stroke="#5EEAD4" stroke-width="12" stroke-linecap="round" stroke-dasharray="{circ * p / 100:.1f} {circ:.1f}"/></svg>
               <div class="dsp" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:52px;font-weight:700">{int(p)}%</div></div>
               <b style="font-size:16px;margin-top:20px">{name}</b><span class="muted" style="font-size:13px;margin-top:4px">{dur} s</span>
               <div style="display:flex;align-items:center;gap:3px;height:50px;width:100%;margin-top:22px">{bars}</div></div>""")
@@ -579,14 +594,14 @@ def page_result():
 
     # --- verdict card
     circ = 2 * np.pi * 50
-    H(f"""<div class="glass row" style="padding:26px 32px;gap:36px;margin-top:14px;border-color:rgba(255,181,71,.35);background:linear-gradient(135deg,rgba(255,181,71,.10),rgba(255,181,71,.02))">
+    H(f"""<div class="glass row" style="padding:26px 32px;gap:36px;margin-top:14px;border-color:rgba(255,181,71,.35);background:rgba(255,181,71,.05)">
       <div class="col" style="flex:1;gap:10px"><span class="lbl">Overall verdict</span>
         <div class="dsp" style="font-size:54px;line-height:58px;font-weight:700;color:#FFB547">{R['verdict']}</div>
         <div style="font-size:15px;line-height:23px;color:#D4C9AE;max-width:520px">{R['summary']}</div></div>
       <div class="row" style="gap:22px"><div style="position:relative;width:110px;height:110px"><svg width="110" height="110" style="transform:rotate(-90deg)">
-        <defs><linearGradient id="rg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6C93FF"/><stop offset="1" stop-color="#FFB547"/></linearGradient></defs>
+        
         <circle cx="55" cy="55" r="50" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="10"/>
-        <circle cx="55" cy="55" r="50" fill="none" stroke="url(#rg2)" stroke-width="10" stroke-linecap="round" stroke-dasharray="{circ * R['confidence'] / 100:.1f} {circ:.1f}"/></svg>
+        <circle cx="55" cy="55" r="50" fill="none" stroke="#FFB547" stroke-width="10" stroke-linecap="round" stroke-dasharray="{circ * R['confidence'] / 100:.1f} {circ:.1f}"/></svg>
         <div class="col" style="position:absolute;inset:0;align-items:center;justify-content:center"><div class="dsp" style="font-size:28px;font-weight:700">{R['confidence']}%</div><div class="muted" style="font-size:13px">confidence</div></div></div>
         <div class="col" style="gap:12px"><div class="col" style="gap:2px"><span class="lbl">Risk level</span><span style="font-size:15px;font-weight:600;color:#FFB547">{R['verdict']}</span></div>
         <div class="col" style="gap:2px"><span class="lbl">Triggered by</span><span style="font-size:14px;line-height:19px;font-weight:600;max-width:210px">{R['triggered_by']}</span></div></div></div>
@@ -610,23 +625,23 @@ def page_result():
         d = R[m["key"]]
         col, _, _ = RISK[d["risk"]]
         with c:
-            H(f"""<div class="card" style="min-height:215px"><div class="row" style="gap:14px;align-items:center;min-height:46px"><div class="ibox" style="width:40px;height:40px">{icon(m['icon'], 17)}</div>
-                  <b style="font-size:15px;line-height:19px">{m['title']}</b></div>
-                  <div class="row" style="justify-content:space-between;margin:16px 0 10px"><span class="big" style="font-size:42px;color:{col}">{d['score']}%</span>{risk_chip(d['risk'])}</div>
-                  {score_bar(d['score'], col)}<p class="muted" style="font-size:13px;margin-top:14px">{d['text']}</p></div>""")
-            st.button("View evidence →", key=f"view_{m['key']}", on_click=go, args=("module",), kwargs=dict(mod=m["n"] - 1))
+            with st.container(key=f"card_{m['key']}"):
+                H(f"""<div class="card" style="min-height:240px"><div class="row" style="gap:14px;align-items:center;min-height:46px"><div class="ibox" style="width:40px;height:40px">{icon(m['icon'], 17)}</div>
+                      <b style="font-size:15px;line-height:19px">{m['title']}</b></div>
+                      <div class="row" style="justify-content:space-between;margin:16px 0 10px"><span class="big" style="font-size:42px;color:{col}">{d['score']}%</span>{risk_chip(d['risk'])}</div>
+                      {score_bar(d['score'], col)}<p class="muted" style="font-size:13px;margin-top:14px">{d['text']}</p>
+                      <p style="font-size:14px;font-weight:600;color:#5EEAD4;margin-top:16px">View evidence →</p></div>""")
+                st.button(" ", key=f"open_{m['key']}", on_click=go, args=("module",), kwargs=dict(mod=m["n"] - 1))
 
-    # --- emotion strip
+    # --- emotion strip (poori strip clickable)
     E = R["emotion"]
-    e1, e2 = st.columns([8.5, 1])
-    with e1:
-        H(f"""<div class="row" style="gap:14px;padding:18px 22px;border-radius:18px;border:1.5px dashed rgba(255,255,255,.15);background:rgba(255,255,255,.02);margin-top:10px">
+    with st.container(key="card_emotion"):
+        H(f"""<div class="row dashed" style="gap:14px;padding:18px 22px;border-radius:18px;border:1.5px dashed rgba(255,255,255,.15);background:rgba(255,255,255,.02);margin-top:10px">
               <div class="ibox" style="width:40px;height:40px">{icon('smile', 17)}</div><b style="font-size:15px">Speech Emotion Recognition</b><span class="pill">Context only</span>
               <span class="muted" style="font-size:14px;flex:1">Shown beside the verdict. It does not change the authenticity score.</span>
-              <span style="font-size:16px;font-weight:600">{E['top']} <span class="muted" style="font-weight:400">{E['top_pct']}%</span></span></div>""")
-    with e2:
-        st.write("")
-        st.button("View →", key="view_emotion", on_click=go, args=("module",), kwargs=dict(mod=3))
+              <span style="font-size:16px;font-weight:600">{E['top']} <span class="muted" style="font-weight:400">{E['top_pct']}%</span></span>
+              <span style="font-size:14px;font-weight:600;color:#C4A8FF;margin-left:10px">View →</span></div>""")
+        st.button(" ", key="open_emotion", on_click=go, args=("module",), kwargs=dict(mod=3))
     H('<p class="muted" style="font-size:12.5px;margin-top:16px">Decision support for reviewers. Reports are not legal evidence.</p>')
 
 
@@ -733,7 +748,7 @@ def module_emotion(R):
         rows = ""
         for k, (name, pct) in enumerate(E["groups"]):
             top = k == 0
-            fill = "linear-gradient(90deg,#C4A8FF,#5EEAD4)" if top else "rgba(150,130,200,.45)"
+            fill = "#5EEAD4" if top else "rgba(150,130,200,.45)"
             line = '<div class="hr"></div>' if k else ""
             rows += (f'{line}<div class="row" style="gap:18px;padding:13px 0"><span style="width:130px;font-size:15px;{"font-weight:600;color:#fff" if top else "color:#9FB0C9"}">{name}</span>'
                      f'<div class="bar" style="flex:1;height:8px"><div style="width:{pct}%;height:8px;background:{fill}"></div></div>'
