@@ -4,10 +4,12 @@ Streamlit frontend (prototype ka same-to-same version)
 
 Run:  streamlit run app.py
 """
+import hashlib
 import io
 import re
 import time
 import wave
+from datetime import datetime
 
 import numpy as np
 import streamlit as st
@@ -42,33 +44,305 @@ RISK = {
 }
 
 
+# ----------------------------------------------------------------------------
+# AUDIO ENGINE (demo)
+# Ye trained model NAHI hai. Ye audio ke basic signal features (loudness, frequency
+# energy, achanak jumps) se demo scores banata hai, taake har recording ka result
+# aur text uski apni audio se aaye. Real models judne par sirf analyze_audio()
+# badalna hai; baaki (text banana, UI) same rahega.
+# ----------------------------------------------------------------------------
+MAX_ANALYSIS_SECONDS = 60
+REF_LIVE = [.85, .90, .88, .80, .72, .70, .62, .58, .43, .38, .30, .28, .20]  # typical live speech curve
+EMO_GROUPS = ["Calm / Neutral", "Positive", "Distressed", "Agitated"]
+TITLES = {m["key"]: m["title"] for m in MODULES}
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def decode_audio(data: bytes):
+    """Audio bytes -> (mono float32 samples, sample rate, poori duration). Na padh sakein to None."""
+    y = sr = None
+    try:
+        import soundfile as sf
+        x, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+        y = x.mean(axis=1)
+    except Exception:
+        y = None
+    if y is None:
+        try:
+            with wave.open(io.BytesIO(data)) as w:
+                sr, ch, sw, n = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()
+                raw = w.readframes(n)
+            if sw == 2:
+                x = np.frombuffer(raw, "<i2").astype(np.float32) / 32768
+            elif sw == 1:
+                x = (np.frombuffer(raw, "u1").astype(np.float32) - 128) / 128
+            elif sw == 4:
+                x = np.frombuffer(raw, "<i4").astype(np.float32) / 2147483648
+            else:
+                return None
+            y = x[: len(x) // ch * ch].reshape(-1, ch).mean(axis=1)
+        except Exception:
+            return None
+    if y is None or sr is None or len(y) < sr * 0.5:
+        return None
+    return y.astype(np.float32), int(sr), float(len(y) / sr)
+
+
+def _lvl(x):
+    return 3 if x >= .7 else 2 if x >= .45 else 1 if x >= .2 else 0
+
+
+def analyze_audio(y, sr):
+    """Audio se evidence nikalta hai. Silent/bahut chhoti audio par None."""
+    y = y[: int(sr * MAX_ANALYSIS_SECONDS)].astype(np.float32)
+    y = y - y.mean()
+    if np.abs(y).max() < 1e-4:
+        return None
+    dur = len(y) / sr
+
+    # ---- 20 ms frames: loudness (dB)
+    win = max(int(sr * 0.02), 8)
+    nfr = len(y) // win
+    fr = y[: nfr * win].reshape(nfr, win)
+    rms = np.sqrt((fr ** 2).mean(axis=1))
+    db = 20 * np.log10(rms + 1e-9)
+    hi, lo = np.percentile(db, 95), np.percentile(db, 10)
+    mask = db > (hi - 30)                      # bolne wale frames
+    t = (np.arange(nfr) + .5) * win / sr
+
+    # ---- waveform envelope (80 bars)
+    sm = np.convolve(rms, np.ones(3) / 3, mode="same")
+    env = np.interp(np.linspace(0, nfr - 1, 80), np.arange(nfr), sm)
+    env = np.clip(np.sqrt(env / (np.percentile(env, 98) + 1e-9)), .08, 1.0)
+
+    # ---- average spectrum of the louder frames
+    N, hop = 1024, 512
+    yy = y if len(y) >= N else np.pad(y, (0, N - len(y)))
+    spf = np.lib.stride_tricks.sliding_window_view(yy, N)[::hop] * np.hanning(N).astype(np.float32)
+    pw = np.abs(np.fft.rfft(spf, axis=1)) ** 2
+    fe = pw.sum(axis=1)
+    keep = fe > np.percentile(fe, 40)
+    mp = pw[keep].mean(axis=0) if keep.any() else pw.mean(axis=0)
+    f = np.fft.rfftfreq(N, 1 / sr)
+    top_f = min(8000.0, sr / 2 * .95)
+
+    def bp(a, b):
+        m = (f >= a) & (f < b)
+        return float(mp[m].sum()) if m.any() else 0.0
+
+    # =============== Module 2: replay clues
+    low_frac = bp(80, 300) / (bp(80, 4000) + 1e-12)
+    low_score = float(np.clip((0.15 - low_frac) / 0.12, 0, 1))
+    if sr >= 16000:
+        hf_ratio = bp(4000, top_f) / (bp(80, 4000) + 1e-12)
+        hf_score = float(np.clip((0.004 - hf_ratio) / 0.004, 0, 1))
+    else:
+        hf_score = 0.0
+    noise_score = float(np.clip((30 - (hi - lo)) / 20, 0, 1))
+    replay_score = int(round(100 * (0.6 * low_score + 0.2 * hf_score + 0.2 * noise_score)))
+    edges = np.geomspace(100, top_f, 14)
+    bdb = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        m = (f >= a) & (f < b)
+        bdb.append(10 * np.log10(mp[m].mean() + 1e-20) if m.any() else -200)
+    bdb = np.array(bdb)
+    bands = np.clip(1 + (bdb - bdb.max()) / 45, .05, 1).tolist()
+    clues = [("Low frequencies weaker than normal speech", _lvl(low_score)),
+             ("Sudden loss of high frequencies", _lvl(hf_score)),
+             ("Steady background noise under the voice", _lvl(noise_score))]
+    clues.sort(key=lambda c: -c[1])
+
+    # =============== Module 3: sudden jumps inside speech
+    jump = np.abs(np.diff(db))
+    events = []
+    for i in np.where(jump > 18)[0]:           # sirf bada achanak step, jo awaz ke beech mein ho
+        if i + 2 >= nfr:
+            continue
+        up = db[i + 1] > db[i]
+        loud_side = max(db[i], db[i + 1]) > hi - 15
+        # baad mein bhi (ya pehle bhi) awaz floor se upar rahe -> pause/word-end nahi, beech ka step
+        stays = (db[max(i - 2, 0):i + 1].min() if up else db[i + 1:i + 4].min()) > lo + 15
+        if loud_side and stays:
+            events.append((int(i), float(jump[i]), False))
+    dig = db < -80
+    i = 1
+    while i < nfr - 1:                          # digital silence beech mein, dono taraf bolna
+        if dig[i] and not dig[i - 1]:
+            j = i
+            while j < nfr and dig[j]:
+                j += 1
+            if j - i <= 15 and mask[max(i - 1, 0)] and j < nfr and mask[j]:
+                events.append((i, 30.0, True))
+            i = j
+        else:
+            i += 1
+    events.sort()
+    clusters = []
+    for ev in events:
+        if clusters and ev[0] - clusters[-1][-1][0] <= 15:
+            clusters[-1].append(ev)
+        else:
+            clusters.append([ev])
+    regions = []
+    for cl in clusters:
+        mag = max(e[1] for e in cl)
+        a = max(0.0, t[cl[0][0]] - .1)
+        b = min(dur, t[cl[-1][0]] + .25)
+        b = max(b, a + .3)
+        conf = int(np.clip(40 + 1.5 * (mag - 16), 40, 90))
+        typ = "Possible cut (digital silence)" if any(e[2] for e in cl) else "Possible splice"
+        regions.append((round(float(a), 1), round(float(b), 1), typ, conf, mag))
+    regions = sorted(sorted(regions, key=lambda r: -r[4])[:4], key=lambda r: r[0])
+    regions = [r[:4] for r in regions]
+    if regions:
+        tamper_score = int(min(95, 0.5 * max(r[3] for r in regions) + 8 * (len(regions) - 1)))
+    else:
+        tamper_score = 5
+
+    # =============== Module 1: segment scores (too clean / too even = synthetic-looking)
+    segs = []
+    for idx in np.array_split(np.arange(nfr), 14):
+        d_ = db[idx]
+        if len(d_) < 3:
+            segs.append(.1)
+            continue
+        clean = float(np.clip((np.percentile(d_, 90) - np.percentile(d_, 10) - 35) / 30, 0, 1))
+        sp = d_[mask[idx]]
+        std = float(sp.std()) if len(sp) > 5 else 6.0
+        regular = float(np.clip((8 - std) / 6, 0, 1))
+        segs.append(float(np.clip(.65 * clean + .35 * regular, .05, .95)))
+    deepfake_score = int(round(100 * (0.7 * np.mean(segs) + 0.3 * np.max(segs))))
+
+    # =============== Module 4: tone groups (rough)
+    cent = float((f * mp).sum() / (mp.sum() + 1e-12))
+    sp_db = db[mask]
+    std_db = float(sp_db.std()) if len(sp_db) > 5 else 6.0
+    ar = 0.5 * np.clip((cent - 700) / 1800, 0, 1) + 0.5 * np.clip((std_db - 4) / 8, 0, 1)
+    raw = np.array([1.15 - ar, 0.9 - abs(ar - .55) * 1.6, 0.55 - abs(ar - .25) * 1.4, 1.1 * ar ** 2 + .05])
+    raw = np.clip(raw, .05, None)
+    pct = np.floor(raw / raw.sum() * 100).astype(int)
+    pct[int(np.argmax(pct))] += 100 - pct.sum()
+
+    return dict(duration=dur, env=env.tolist(), segments=segs, deepfake_score=deepfake_score,
+                replay_score=replay_score, bands=bands, clues=clues,
+                tamper_score=tamper_score, regions=regions,
+                emotion=list(zip(EMO_GROUPS, [int(p) for p in pct])))
+
+
+def sample_evidence():
+    """Jab file na ho ya padhi na jaye: prototype wale example numbers."""
+    return dict(duration=12.4, env=(wave_heights(80, 3, 10, 40) / 40).tolist(),
+                segments=[.30, .42, .38, .20, .16, .33, .42, .35, .17, .19, .36, .43, .31, .14],
+                deepfake_score=12, replay_score=81,
+                bands=[.35, .42, .50, .62, .75, .72, .65, .56, .43, .38, .32, .25, .20],
+                clues=[("Low frequencies weaker than normal speech", 3),
+                       ("Room echo does not match a close microphone", 3),
+                       ("Speaker hum and noise floor", 2)],
+                tamper_score=35,
+                regions=[(3.2, 3.9, "Possible splice", 58), (8.1, 8.6, "Possible copy-move", 44)],
+                emotion=[("Calm / Neutral", 58), ("Positive", 11), ("Distressed", 17), ("Agitated", 14)])
+
+
+def risk_of(score):
+    return "low" if score < 25 else "medium" if score < 50 else "high"
+
+
+def _times(regs):
+    ts = [f"{a} s" for a, *_ in regs]
+    return ts[0] if len(ts) == 1 else ", ".join(ts[:-1]) + " and " + ts[-1]
+
+
+def build_result(F, filename, source, note):
+    """Evidence (F) se final result dict: scores, risk, verdict aur sab text."""
+    dur = round(F["duration"], 1)
+    sc = {"deepfake": F["deepfake_score"], "replay": F["replay_score"], "tamper": F["tamper_score"]}
+    top_key = max(sc, key=sc.get)
+    top = sc[top_key]
+    n_high = sum(v >= 50 for v in sc.values())
+
+    if top < 25:
+        vkey, verdict, conf = "authentic", "Likely Authentic", 100 - top
+        trig = "No module raised a warning"
+        summary = ("No module found a strong sign of an AI-made voice, playback or editing. "
+                   "The recording looks genuine, but a person should still make the final call.")
+    elif n_high >= 2 or sc["deepfake"] >= 70 or top >= 95:
+        vkey, verdict, conf = "manipulated", "Likely Manipulated", min(95, top)
+        trig = TITLES[top_key]
+        summary = (f"Several modules show strong warning signs, led by {TITLES[top_key]} ({top}%). "
+                   "Do not trust this recording without checking it carefully.")
+    else:
+        vkey, verdict, conf = "suspicious", "Suspicious", min(90, round(40 + .4 * top))
+        trig = TITLES[top_key]
+        summary = (f"{TITLES[top_key]} gave the strongest warning ({top}%). The other modules show "
+                   "weaker signs. Review its evidence before trusting this recording.")
+    main_reason = f" It is the main reason for the {verdict} verdict."
+
+    # ---- Module 1
+    segs = F["segments"]
+    k, n = sum(s >= .5 for s in segs), len(segs)
+    pk_t = round((int(np.argmax(segs)) + .5) / n * dur, 1)
+    r1 = risk_of(sc["deepfake"])
+    df = dict(score=sc["deepfake"], risk=r1, segments=segs,
+              text={"low": "Authenticity verdict: likely genuine voice", "medium": "Authenticity verdict: uncertain",
+                    "high": "Authenticity verdict: likely synthetic voice"}[r1],
+              seg_note=(f"{n} segments, all below the threshold" if k == 0 else f"{k} of {n} segments above the threshold"),
+              caption={"low": "Attention is weak and spread out, so no single part of the voice looks artificial.",
+                       "medium": f"Some parts draw more attention, mostly around {pk_t} s. Listen to those parts.",
+                       "high": "Attention is strong across many parts, so the voice looks artificial in several places."}[r1],
+              meaning={"low": "No strong sign of a synthetic voice. The recording has natural background noise and natural changes in loudness.",
+                       "medium": f"Some parts of the voice look unusually clean or even, strongest around {pk_t} s. This is a warning sign but not proof, so a person should listen to those parts.",
+                       "high": "Large parts of the voice look unusually clean and even, which is common in synthetic voices. Treat this recording with caution and check it by ear."}[r1])
+    if top_key == "deepfake" and vkey != "authentic":
+        df["meaning"] += main_reason
+
+    # ---- Module 2
+    r2 = risk_of(sc["replay"])
+    strong = [c for c in F["clues"] if c[1] >= 2]
+    lead = (strong[0][0] if strong else F["clues"][0][0]).lower()
+    rp = dict(score=sc["replay"], risk=r2, bands=F["bands"], clues=F["clues"],
+              text={"low": "Liveness status: likely live", "medium": "Liveness status: uncertain",
+                    "high": "Liveness status: likely replayed"}[r2],
+              meaning={"low": "No strong sign of playback. Low frequencies and background noise look like a person speaking close to a microphone.",
+                       "medium": f"Some signs of playback were found ({lead}). The signs are not strong, so a person should listen for speaker or room sound.",
+                       "high": f"This sounds like a recording played through a speaker, not a person speaking live. Strongest clue: {lead}."}[r2])
+    if top_key == "replay" and vkey != "authentic":
+        rp["meaning"] += main_reason
+
+    # ---- Module 3
+    regs = F["regions"]
+    r3 = risk_of(sc["tamper"])
+    tp = dict(score=sc["tamper"], risk=r3, regions=regs,
+              text=f"Tampering regions: {len(regs)} found" if regs else "Tampering regions: none found",
+              meaning=("No sudden breaks were found inside the speech, so the recording sounds continuous." if not regs else
+                       f"{len(regs)} short place{'s' if len(regs) > 1 else ''} (at {_times(regs)}) {'shows' if len(regs) == 1 else 'show'} a sudden jump in loudness inside speech. "
+                       f"These may be cuts or edits, but natural speech can also do this, so a person should listen to {'it' if len(regs) == 1 else 'them'}."))
+    if top_key == "tamper" and vkey != "authentic":
+        tp["meaning"] += main_reason
+
+    # ---- Module 4
+    groups = F["emotion"]
+    top_g = max(groups, key=lambda g: g[1])
+
+    return {"file": filename, "duration": dur, "analyzed_on": datetime.now().strftime("%d %b %Y"),
+            "source": source, "note": note, "env": F["env"],
+            "vkey": vkey, "verdict": verdict, "confidence": int(conf), "triggered_by": trig, "summary": summary,
+            "deepfake": df, "replay": rp, "tamper": tp,
+            "emotion": {"top": top_g[0], "top_pct": top_g[1], "groups": groups}}
+
+
 def run_analysis(audio_bytes, filename):
     """
-    >>> YAHAN APNE REAL MODELS CALL KARO <<<
-    Abhi ye prototype wale fixed (mock) numbers return karta hai.
-    Baad mein yahan model1(audio), model2(audio)... lagao aur same dict return karo.
+    Audio -> result dict (poora UI isi dict se chalta hai).
+    Real models judne par analyze_audio() ki jagah apne models se wahi evidence (F) banao.
     """
-    return {
-        "file": filename,
-        "duration": 12.4,
-        "analyzed_on": "13 Nov 2026",
-        "verdict": "Suspicious",
-        "confidence": 71,
-        "triggered_by": "Liveness & Replay Attack Detection",
-        "summary": ("Strong signs of replay, but no clear sign of an AI-made voice. "
-                    "Review the Liveness & Replay Attack Detection evidence before "
-                    "trusting this recording."),
-        "deepfake": {"score": 12, "risk": "low", "text": "Authenticity verdict: likely genuine voice",
-                     "segments": [.30, .42, .38, .20, .16, .33, .42, .35, .17, .19, .36, .43, .31, .14]},
-        "replay": {"score": 81, "risk": "high", "text": "Liveness status: likely replayed",
-                   "clues": [("Room echo does not match a close microphone", 3),
-                             ("Low frequencies weaker than normal speech", 3),
-                             ("Speaker hum and noise floor", 2)]},
-        "tamper": {"score": 35, "risk": "medium", "text": "Tampering regions: 2 found",
-                   "regions": [(3.2, 3.9, "Possible splice", 58), (8.1, 8.6, "Possible copy-move", 44)]},
-        "emotion": {"top": "Calm / Neutral", "top_pct": 58,
-                    "groups": [("Calm / Neutral", 58), ("Positive", 11), ("Distressed", 17), ("Agitated", 14)]},
-    }
+    dec = decode_audio(audio_bytes) if audio_bytes else None
+    F = analyze_audio(dec[0], dec[1]) if dec else None
+    if F:
+        return build_result(F, filename, "signal",
+                            "Demo scoring: results come from basic audio signal features. Trained detection models are not connected yet.")
+    note = ("This file could not be read here, so sample values are shown. Use a WAV, FLAC or OGG file for demo scoring."
+            if audio_bytes else "Sample recording with fixed example values.")
+    return build_result(sample_evidence(), filename, "sample", note)
 
 
 # ----------------------------------------------------------------------------
@@ -117,6 +391,7 @@ p{margin:0}
 .stButton>button[kind="secondary"], .stButton>button[data-testid="stBaseButton-secondary"]{
   background:rgba(255,255,255,.03) !important;color:#EAF0FA !important;border:1px solid rgba(255,255,255,.2) !important;}
 .stButton>button[kind="secondary"]:hover{background:rgba(255,255,255,.08) !important}
+.stButton>button:disabled{opacity:.45 !important;cursor:not-allowed !important;transform:none !important;filter:none !important}
 
 .stMarkdown h1,.stMarkdown h2,.stMarkdown h3{padding:0 !important}
 .stButton>button p{font-weight:600;font-size:15px}
@@ -161,6 +436,43 @@ p{margin:0}
 .st-key-cta{border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:70px 20px 56px !important;
   background:rgba(255,255,255,.02);position:relative;overflow:hidden}
 .st-key-cta .stButton{display:flex;justify-content:center}
+
+/* ================= MOBILE (phone) ================= */
+@media (max-width: 768px){
+  .block-container{padding:1rem 1rem 3rem !important}
+  .stApp,[data-testid="stMain"],[data-testid="stAppViewContainer"]{overflow-x:hidden !important}
+  .stMarkdown h1{font-size:30px !important;line-height:1.15 !important}
+  .stMarkdown h1[style*="font-size:64px"]{font-size:38px !important;line-height:1.1 !important}
+  .stMarkdown h2{font-size:26px !important;line-height:1.2 !important}
+  .vword{font-size:38px !important;line-height:42px !important}
+  .big{font-size:36px !important}
+  .card{padding:18px 16px}
+  /* verdict card: sab kuch ek ke neeche ek */
+  .vcard{flex-direction:column !important;align-items:stretch !important;gap:20px !important;padding:20px !important}
+  .vcard>div{width:100% !important;max-width:100% !important;flex:none !important}
+  .vcard .row{flex-wrap:wrap}
+  .vscale{width:100% !important}
+  .estrip{flex-wrap:wrap}
+  .estrip>span.muted{flex-basis:100% !important}
+  /* hero graphic */
+  [style*="height:500px"]{height:360px !important;overflow:hidden}
+  svg[height="500"]{height:360px !important}
+  [style*="position:absolute"].glass{padding:8px 12px !important}
+  /* chhoti rows / tables */
+  [style*="width:240px"]{width:auto !important;flex:1;min-width:0}
+  .trow>span[style*="width:34%"]{width:40% !important}
+  .ename{width:96px !important}
+  .fbars{gap:6px !important}
+  .clue{flex-wrap:wrap}
+  div[style*="display:flex;align-items:center;gap:3px"]{gap:1px !important}
+  /* module tabs: 2 x 2 */
+  .st-key-tabs [data-testid="stHorizontalBlock"]{flex-wrap:wrap !important}
+  .st-key-tabs [data-testid="stColumn"]{flex:1 1 calc(50% - 4px) !important;min-width:calc(50% - 4px) !important;width:calc(50% - 4px) !important}
+  .stApp .st-key-tabs .stButton>button{padding:.5rem .3rem !important}
+  .stApp .st-key-tabs .stButton>button p{white-space:normal !important;font-size:12px !important;line-height:1.25}
+  .st-key-drop{padding:20px 12px 14px !important}
+  .st-key-cta{padding:44px 14px 36px !important}
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -209,13 +521,18 @@ def wave_heights(n, seed=3, lo=10, hi=38):
     return (lo + (hi - lo) * (0.35 * base + 0.65 * rng.random(n))).astype(int)
 
 
-def wave_bars(n=80, height=46, regions=(), total=12.4, hl="#FFB547", base="rgba(255,255,255,.22)", seed=3, gap=3):
-    hs = wave_heights(n, seed, 12, height - 8)
+def wave_bars(n=80, height=46, regions=(), total=12.4, hl="#FFB547", base="rgba(255,255,255,.22)", seed=3, gap=3, env=None):
+    """Waveform bars. env di ho (0..1 list) to asli audio ka waveform, warna seed wala design-waveform."""
+    if env is not None:
+        e = np.interp(np.linspace(0, len(env) - 1, n), np.arange(len(env)), env)
+        hs = (8 + e * (height - 8)).astype(int)
+    else:
+        hs = wave_heights(n, seed, 12, height - 8)
     out = [f'<div style="height:{height}px;display:flex;align-items:center;gap:{gap}px">']
     for i, h in enumerate(hs):
         t = (i + .5) / n * total
         on = any(a <= t <= b for a, b in regions)
-        out.append(f'<div style="flex:1;height:{h}px;border-radius:3px;background:{hl if on else base}"></div>')
+        out.append(f'<div style="flex:1;height:{int(h)}px;border-radius:3px;background:{hl if on else base}"></div>')
     out.append("</div>")
     return "".join(out)
 
@@ -229,7 +546,7 @@ def risk_chip(risk):
     return f'<span class="chip" style="background:{bg};color:{c}">{label}</span>'
 
 
-def heatmap_svg(rows=16, cols=32, height=308, seed=7, radius_px=14):
+def heatmap_svg(rows=16, cols=32, height=308, seed=7, radius_px=14, col_scores=None):
     rng = np.random.default_rng(seed)
     g = rng.random((rows, cols))
     k = np.array([[1, 2, 1], [2, 4, 2], [1, 2, 1]], float)
@@ -239,6 +556,9 @@ def heatmap_svg(rows=16, cols=32, height=308, seed=7, radius_px=14):
         g = sum(k[a, b] * p[a:a + rows, b:b + cols] for a in range(3) for b in range(3))
     g = (g - g.min()) / (g.max() - g.min())
     g *= (1.25 - 0.85 * np.linspace(0, 1, rows))[:, None]
+    if col_scores is not None:   # asli segment scores se: high score wali jagah roshan
+        cs = np.interp(np.linspace(0, len(col_scores) - 1, cols), np.arange(len(col_scores)), col_scores)
+        g = g * (0.25 + 1.6 * cs)[None, :]
     g = np.clip(g, 0, 1)
 
     def color(v):
@@ -448,12 +768,9 @@ def page_home():
 
 # ---------------------------------------------------------------------------
 def audio_duration(uploaded):
-    """WAV ki length nikalta hai; baaki formats ke liye None."""
-    try:
-        with wave.open(io.BytesIO(uploaded.getvalue())) as w:
-            return round(w.getnframes() / w.getframerate(), 1)
-    except Exception:
-        return None
+    """Upload ki hui file ki length (WAV/FLAC/OGG). Na padh sakein to None."""
+    dec = decode_audio(uploaded.getvalue())
+    return round(dec[2], 1) if dec else None
 
 
 def page_upload():
@@ -483,12 +800,18 @@ def page_upload():
         if up is not None:
             name, dur = up.name, audio_duration(up)
             dur_txt = f"{dur} s" if dur else "—"
+            unreadable = dur is None
         else:
-            name, dur_txt = SAMPLE_NAME, "12.4 s"
+            name, dur_txt, unreadable = "No file selected", "—", False
+        ready_chip = ("Format not readable", "rgba(255,181,71,.14)", "#FFB547") if unreadable else \
+                     ("Ready", "rgba(61,220,151,.14)", "#3DDC97") if up is not None else \
+                     ("Waiting", "rgba(255,255,255,.08)", "#9FB0C9")
         H(f"""<div class="card" style="margin-top:16px;padding:14px 22px"><div class="row" style="gap:14px">
               <div class="ibox" style="width:36px;height:36px;background:rgba(61,220,151,.1);border-color:rgba(61,220,151,.25)">{icon('mic', 16)}</div>
               <span style="flex:1;font-size:15px">{name}</span><span class="muted" style="font-size:14px">{dur_txt}</span>
-              <span class="chip" style="background:rgba(61,220,151,.14);color:#3DDC97">Ready</span></div></div>""")
+              <span class="chip" style="background:{ready_chip[1]};color:{ready_chip[2]}">{ready_chip[0]}</span></div></div>""")
+        if unreadable:
+            H('<p class="muted" style="font-size:13px;margin-top:10px">This format cannot be read for demo scoring, so sample values will be shown. Use a WAV, FLAC or OGG file.</p>')
     with right:
         rows = ""
         for m in MODULES:
@@ -502,15 +825,25 @@ def page_upload():
         st.write("")
 
         def start():
-            if up is not None:
-                st.session_state.audio_bytes, st.session_state.audio_name = up.getvalue(), up.name
-                st.session_state.audio_dur = audio_duration(up)
-            else:
-                st.session_state.audio_bytes, st.session_state.audio_name = None, SAMPLE_NAME
-                st.session_state.audio_dur = 12.4
+            # Bina audio ke aage process nahi hoga
+            f = st.session_state.get("uploader")
+            if f is None:
+                st.session_state.need_audio = True
+                return
+            st.session_state.need_audio = False
+            data = f.getvalue()
+            st.session_state.audio_bytes, st.session_state.audio_name = data, f.name
+            st.session_state.audio_dur = audio_duration(f) or 12.4
+            st.session_state.audio_id = hashlib.md5(data).hexdigest()
             st.session_state.page = "analyzing"
 
-        st.button("Analyze audio", type="primary", key="go_analyze", use_container_width=True, on_click=start)
+        st.button("Analyze audio", type="primary", key="go_analyze", use_container_width=True,
+                  on_click=start, disabled=up is None)
+        if up is None:
+            if st.session_state.pop("need_audio", False):
+                st.warning("Please upload an audio file first.")
+            else:
+                H('<p class="muted" style="font-size:13px;margin-top:8px;text-align:center">Upload an audio file to enable analysis.</p>')
 
 
 # ---------------------------------------------------------------------------
@@ -572,13 +905,21 @@ def page_analyzing():
 
 # ---------------------------------------------------------------------------
 def get_result():
-    if "result" not in st.session_state or st.session_state.get("result_for") != st.session_state.get("audio_name"):
+    aid = st.session_state.get("audio_id", "sample")
+    if st.session_state.get("result_for") != aid:
         name = st.session_state.get("audio_name", SAMPLE_NAME)
-        res = run_analysis(st.session_state.get("audio_bytes"), name)
-        if st.session_state.get("audio_dur"):
-            res["duration"] = st.session_state.audio_dur
-        st.session_state.result, st.session_state.result_for = res, name
+        st.session_state.result = run_analysis(st.session_state.get("audio_bytes"), name)
+        st.session_state.result_for = aid
     return st.session_state.result
+
+
+VERDICT_STYLE = {
+    # color, card tint, card border, active index on scale, summary text color
+    "authentic": ("#3DDC97", "rgba(61,220,151,.05)", "rgba(61,220,151,.35)", 0, "#BFE3D2"),
+    "suspicious": ("#FFB547", "rgba(255,181,71,.05)", "rgba(255,181,71,.35)", 1, "#D4C9AE"),
+    "manipulated": ("#FF5D6C", "rgba(255,93,108,.05)", "rgba(255,93,108,.35)", 2, "#E3C4C8"),
+}
+SCALE = [("Likely Authentic", "61,220,151"), ("Suspicious", "255,181,71"), ("Likely Manipulated", "255,93,108")]
 
 
 def page_result():
@@ -592,30 +933,37 @@ def page_result():
         st.write("")
         st.button("Analyze another file", type="primary", key="another", on_click=go, args=("upload",), use_container_width=True)
 
+    col, tint, border, active, sum_col = VERDICT_STYLE[R["vkey"]]
+    bars = "".join(f'<div style="flex:1;height:10px;border-radius:5px;background:{f"rgb({rgb})" if i == active else f"rgba({rgb},.35)"}"></div>' for i, (_, rgb) in enumerate(SCALE))
+    labs = "".join(f'<span style="{f"color:{col};font-weight:600" if i == active else ""}">{n}</span>' for i, (n, _) in enumerate(SCALE))
+
     # --- verdict card
     circ = 2 * np.pi * 50
-    H(f"""<div class="glass row" style="padding:26px 32px;gap:36px;margin-top:14px;border-color:rgba(255,181,71,.35);background:rgba(255,181,71,.05)">
+    H(f"""<div class="glass row vcard" style="padding:26px 32px;gap:36px;margin-top:14px;border-color:{border};background:{tint}">
       <div class="col" style="flex:1;gap:10px"><span class="lbl">Overall verdict</span>
-        <div class="dsp" style="font-size:54px;line-height:58px;font-weight:700;color:#FFB547">{R['verdict']}</div>
-        <div style="font-size:15px;line-height:23px;color:#D4C9AE;max-width:520px">{R['summary']}</div></div>
-      <div class="row" style="gap:22px"><div style="position:relative;width:110px;height:110px"><svg width="110" height="110" style="transform:rotate(-90deg)">
-        
+        <div class="dsp vword" style="font-size:54px;line-height:58px;font-weight:700;color:{col}">{R['verdict']}</div>
+        <div style="font-size:15px;line-height:23px;color:{sum_col};max-width:520px">{R['summary']}</div></div>
+      <div class="row" style="gap:22px"><div style="position:relative;width:110px;height:110px;flex-shrink:0"><svg width="110" height="110" style="transform:rotate(-90deg)">
         <circle cx="55" cy="55" r="50" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="10"/>
-        <circle cx="55" cy="55" r="50" fill="none" stroke="#FFB547" stroke-width="10" stroke-linecap="round" stroke-dasharray="{circ * R['confidence'] / 100:.1f} {circ:.1f}"/></svg>
+        <circle cx="55" cy="55" r="50" fill="none" stroke="{col}" stroke-width="10" stroke-linecap="round" stroke-dasharray="{circ * R['confidence'] / 100:.1f} {circ:.1f}"/></svg>
         <div class="col" style="position:absolute;inset:0;align-items:center;justify-content:center"><div class="dsp" style="font-size:28px;font-weight:700">{R['confidence']}%</div><div class="muted" style="font-size:13px">confidence</div></div></div>
-        <div class="col" style="gap:12px"><div class="col" style="gap:2px"><span class="lbl">Risk level</span><span style="font-size:15px;font-weight:600;color:#FFB547">{R['verdict']}</span></div>
+        <div class="col" style="gap:12px"><div class="col" style="gap:2px"><span class="lbl">Risk level</span><span style="font-size:15px;font-weight:600;color:{col}">{R['verdict']}</span></div>
         <div class="col" style="gap:2px"><span class="lbl">Triggered by</span><span style="font-size:14px;line-height:19px;font-weight:600;max-width:210px">{R['triggered_by']}</span></div></div></div>
-      <div class="col" style="width:420px;gap:10px"><span class="lbl">Verdict scale</span>
-        <div class="row" style="gap:5px"><div style="flex:1;height:10px;border-radius:5px;background:rgba(61,220,151,.35)"></div><div style="flex:1;height:10px;border-radius:5px;background:#FFB547"></div><div style="flex:1;height:10px;border-radius:5px;background:rgba(255,93,108,.35)"></div></div>
-        <div class="row muted" style="justify-content:space-between;font-size:12px"><span>Likely Authentic</span><span style="color:#FFB547;font-weight:600">Suspicious</span><span>Likely Manipulated</span></div></div></div>""")
+      <div class="col vscale" style="width:420px;gap:10px"><span class="lbl">Verdict scale</span>
+        <div class="row" style="gap:5px">{bars}</div>
+        <div class="row muted" style="justify-content:space-between;font-size:12px">{labs}</div></div></div>""")
 
-    # --- evidence waveform
-    regs = [(a_, b_) for a_, b_, _, _ in R["tamper"]["regions"]]
-    rail = "".join(f'<div style="position:absolute;left:{a_ / R["duration"] * 100:.1f}%;width:{(b_ - a_) / R["duration"] * 100:.1f}%;height:5px;border-radius:3px;background:#FFB547"></div>' for a_, b_ in regs)
-    edits_txt = " and ".join(f"{a_} s" for a_, _ in regs)
-    H(f"""<div class="glass col" style="padding:20px 24px;gap:12px;margin-top:18px"><div class="row" style="justify-content:space-between">
-          <span style="font-size:15px;font-weight:600">Evidence on the recording</span><span class="muted" style="font-size:13px">Possible edits at {edits_txt}</span></div>
-          {wave_bars(80, 46, regions=regs, total=12.4, seed=3)}
+    if R.get("note"):
+        H(f'<p class="muted" style="font-size:12.5px;margin-top:12px">{R["note"]}</p>')
+
+    # --- evidence waveform (asli audio ka waveform)
+    regs = [(a_, b_) for a_, b_, *_ in R["tamper"]["regions"]]
+    dur = R["duration"]
+    rail = "".join(f'<div style="position:absolute;left:{a_ / dur * 100:.1f}%;width:{(b_ - a_) / dur * 100:.1f}%;height:5px;border-radius:3px;background:#FFB547"></div>' for a_, b_ in regs)
+    edits_txt = f"Possible edits at {_times(R['tamper']['regions'])}" if regs else "No edits found"
+    H(f"""<div class="glass col" style="padding:20px 24px;gap:12px;margin-top:18px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <span style="font-size:15px;font-weight:600">Evidence on the recording</span><span class="muted" style="font-size:13px">{edits_txt}</span></div>
+          {wave_bars(80, 46, regions=regs, total=dur, env=R['env'])}
           <div style="position:relative;height:5px;border-radius:3px;background:rgba(255,255,255,.06)">{rail}</div></div>""")
 
     # --- three module cards
@@ -623,20 +971,20 @@ def page_result():
     cols = st.columns(3, gap="medium")
     for c, m in zip(cols, MODULES[:3]):
         d = R[m["key"]]
-        col, _, _ = RISK[d["risk"]]
+        mc, _, _ = RISK[d["risk"]]
         with c:
             with st.container(key=f"card_{m['key']}"):
                 H(f"""<div class="card" style="min-height:240px"><div class="row" style="gap:14px;align-items:center;min-height:46px"><div class="ibox" style="width:40px;height:40px">{icon(m['icon'], 17)}</div>
                       <b style="font-size:15px;line-height:19px">{m['title']}</b></div>
-                      <div class="row" style="justify-content:space-between;margin:16px 0 10px"><span class="big" style="font-size:42px;color:{col}">{d['score']}%</span>{risk_chip(d['risk'])}</div>
-                      {score_bar(d['score'], col)}<p class="muted" style="font-size:13px;margin-top:14px">{d['text']}</p>
+                      <div class="row" style="justify-content:space-between;margin:16px 0 10px"><span class="big" style="font-size:42px;color:{mc}">{d['score']}%</span>{risk_chip(d['risk'])}</div>
+                      {score_bar(d['score'], mc)}<p class="muted" style="font-size:13px;margin-top:14px">{d['text']}</p>
                       <p style="font-size:14px;font-weight:600;color:#5EEAD4;margin-top:16px">View evidence →</p></div>""")
                 st.button(" ", key=f"open_{m['key']}", on_click=go, args=("module",), kwargs=dict(mod=m["n"] - 1))
 
     # --- emotion strip (poori strip clickable)
     E = R["emotion"]
     with st.container(key="card_emotion"):
-        H(f"""<div class="row dashed" style="gap:14px;padding:18px 22px;border-radius:18px;border:1.5px dashed rgba(255,255,255,.15);background:rgba(255,255,255,.02);margin-top:10px">
+        H(f"""<div class="row dashed estrip" style="gap:14px;padding:18px 22px;border-radius:18px;border:1.5px dashed rgba(255,255,255,.15);background:rgba(255,255,255,.02);margin-top:10px">
               <div class="ibox" style="width:40px;height:40px">{icon('smile', 17)}</div><b style="font-size:15px">Speech Emotion Recognition</b><span class="pill">Context only</span>
               <span class="muted" style="font-size:14px;flex:1">Shown beside the verdict. It does not change the authenticity score.</span>
               <span style="font-size:16px;font-weight:600">{E['top']} <span class="muted" style="font-weight:400">{E['top_pct']}%</span></span>
@@ -681,64 +1029,69 @@ def module_deepfake(R):
     d = R["deepfake"]
     L, Rt = st.columns([1.9, 1], gap="large")
     with L:
-        H(f"""<div class="card" style="padding:22px 24px"><div class="row" style="justify-content:space-between"><b style="font-size:16px">Where the check looked</b>
-              <span class="muted" style="font-size:13px">Brighter areas drew more attention</span></div><div style="margin-top:18px">{heatmap_svg()}</div>
-              {axis(['0 s', '3 s', '6 s', '9 s', f"{R['duration']} s"])}
-              <p class="muted" style="font-size:14px;margin-top:16px">Attention is weak and spread out, so no single part of the voice looks artificial.</p></div>""")
+        H(f"""<div class="card" style="padding:22px 24px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><b style="font-size:16px">Where the check looked</b>
+              <span class="muted" style="font-size:13px">Brighter areas drew more attention</span></div><div style="margin-top:18px">{heatmap_svg(col_scores=d['segments'])}</div>
+              {axis(['0 s', f"{R['duration'] / 4:.1f} s", f"{R['duration'] / 2:.1f} s", f"{R['duration'] * .75:.1f} s", f"{R['duration']} s"])}
+              <p class="muted" style="font-size:14px;margin-top:16px">{d['caption']}</p></div>""")
     with Rt:
         H(score_panel("Risk of an AI-made voice", d["score"], d["risk"]))
-        segs = "".join(f'<div style="flex:1;height:{int(v * 120)}px;border-radius:3px;background:#34C084"></div>' for v in d["segments"])
-        H(f"""<div class="card" style="margin-top:16px"><b style="font-size:16px">Score for each segment</b>
-              <div style="display:flex;align-items:flex-end;gap:5px;height:62px;margin:18px 0 14px">{segs}</div>
-              <p class="muted" style="font-size:13px">{len(d['segments'])} segments, all below the threshold</p></div>""")
-        H(meaning_card("No strong sign of a synthetic voice. The attention is weak and spread out across the recording."))
+        col = RISK[d["risk"]][0]
+        segs = "".join(f'<div style="flex:1;height:{max(min(v, 1.0) * 100, 6):.0f}%;border-radius:3px;background:{"#FF5D6C" if v >= .5 else "#34C084"}"></div>' for v in d["segments"])
+        H(f"""<div class="card" style="margin-top:16px"><b style="font-size:16px;display:block;position:relative;z-index:1">Score for each segment</b>
+              <div style="display:flex;align-items:flex-end;gap:5px;height:90px;margin:18px 0 14px;overflow:hidden">{segs}</div>
+              <p class="muted" style="font-size:13px">{d['seg_note']}</p></div>""")
+        H(meaning_card(d["meaning"]))
+
+
+CLUE_STYLE = {0: ("#7C8AA3", "Not found"), 1: ("#8FA0BA", "Weak"), 2: ("#FFB547", "Medium"), 3: ("#FF5D6C", "Strong")}
 
 
 def module_replay(R):
     d = R["replay"]
-    clip = [.35, .42, .50, .62, .75, .72, .65, .56, .43, .38, .32, .25, .20]
-    live = [.85, .90, .88, .80, .72, .70, .62, .58, .43, .38, .30, .28, .20]
     pairs = "".join(f'<div style="flex:1;display:flex;align-items:flex-end;gap:3px"><div style="flex:1;height:{int(a * 100)}px;background:#FF5D6C;border-radius:3px 3px 0 0"></div>'
-                    f'<div style="flex:1;height:{int(b * 100)}px;background:#4A4D57;border-radius:3px 3px 0 0"></div></div>' for a, b in zip(clip, live))
+                    f'<div style="flex:1;height:{int(b * 100)}px;background:#4A4D57;border-radius:3px 3px 0 0"></div></div>' for a, b in zip(d["bands"], REF_LIVE))
     L, Rt = st.columns([1.9, 1], gap="large")
     with L:
-        H(f"""<div class="card"><div class="row" style="justify-content:space-between"><b style="font-size:16px">Energy by frequency</b>
+        H(f"""<div class="card"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><b style="font-size:16px">Energy by frequency</b>
               <span class="row muted" style="gap:14px;font-size:12.5px"><span class="row" style="gap:6px"><i style="width:9px;height:9px;border-radius:2px;background:#FF5D6C;display:inline-block"></i>This clip</span>
               <span class="row" style="gap:6px"><i style="width:9px;height:9px;border-radius:2px;background:#4A4D57;display:inline-block"></i>Typical live speech</span></span></div>
-              <div style="display:flex;align-items:flex-end;gap:14px;height:110px;margin-top:22px">{pairs}</div>{axis(['Low', 'Frequency', 'High'])}</div>""")
+              <div style="display:flex;align-items:flex-end;gap:14px;height:110px;margin-top:22px" class="fbars">{pairs}</div>{axis(['Low', 'Frequency', 'High'])}</div>""")
         rows = ""
         for k, (txt, lvl) in enumerate(d["clues"]):
-            col, lab = ("#FF5D6C", "Strong") if lvl == 3 else ("#FFB547", "Medium")
+            col, lab = CLUE_STYLE[lvl]
             dashes = "".join(f'<i style="width:18px;height:5px;border-radius:3px;background:{col if n < lvl else "rgba(255,255,255,.14)"};display:inline-block"></i>' for n in range(3))
             line = '<div class="hr"></div>' if k else ""
-            rows += f'{line}<div class="row" style="padding:13px 0;justify-content:space-between"><span style="font-size:15px">{txt}</span><span class="row" style="gap:14px"><span style="display:flex;gap:4px">{dashes}</span><b style="font-size:13px;color:{col};width:52px;text-align:right">{lab}</b></span></div>'
+            rows += f'{line}<div class="row clue" style="padding:13px 0;justify-content:space-between;gap:12px"><span style="font-size:15px">{txt}</span><span class="row" style="gap:14px;flex-shrink:0"><span style="display:flex;gap:4px">{dashes}</span><b style="font-size:13px;color:{col};width:64px;text-align:right">{lab}</b></span></div>'
         H(f'<div class="card" style="margin-top:16px;padding-bottom:10px"><b style="font-size:16px">Clues the check found</b><div style="margin-top:6px">{rows}</div></div>')
     with Rt:
         H(score_panel("Chance the recording is a replay", d["score"], d["risk"]))
         live_pct = 100 - d["score"]
         H(f"""<div class="card" style="margin-top:16px"><span class="lbl" style="font-size:14px">Chance it was spoken live</span>
               <div class="big" style="font-size:34px;color:#C9D3E6;margin:8px 0 12px">{live_pct}%</div>{score_bar(live_pct, '#7C8AA3')}</div>""")
-        H(meaning_card("This sounds like a recording played through a speaker, not a person speaking live. It is the main reason for the Suspicious verdict."))
+        H(meaning_card(d["meaning"]))
 
 
 def module_tamper(R):
     d = R["tamper"]
     dur = R["duration"]
-    regs = [(a, b) for a, b, _, _ in d["regions"]]
+    regs = [(a, b) for a, b, *_ in d["regions"]]
     boxes = "".join(f'<div style="position:absolute;top:8px;bottom:8px;left:{a / dur * 100:.1f}%;width:{(b - a) / dur * 100:.1f}%;border:1px solid #FFB547;border-radius:6px;background:rgba(255,181,71,.10)"></div>' for a, b in regs)
-    H(f"""<div class="card"><div class="row" style="justify-content:space-between"><b style="font-size:16px">Timeline</b>
+    H(f"""<div class="card"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><b style="font-size:16px">Timeline</b>
           <span class="row muted" style="gap:14px;font-size:12.5px"><span class="row" style="gap:6px"><i style="width:9px;height:9px;border-radius:2px;background:#4A4D57;display:inline-block"></i>Untouched</span>
           <span class="row" style="gap:6px"><i style="width:9px;height:9px;border-radius:2px;background:#FFB547;display:inline-block"></i>Possible edit</span></span></div>
-          <div style="position:relative;margin-top:16px;padding:12px 12px;border-radius:12px;background:rgba(255,255,255,.03)">{wave_bars(70, 120, regions=regs, total=dur, base='rgba(255,255,255,.28)', seed=3)}{boxes}</div>
-          {axis(['0 s', '3 s', '6 s', '9 s', f'{dur} s'])}</div>""")
+          <div style="position:relative;margin-top:16px;padding:12px 12px;border-radius:12px;background:rgba(255,255,255,.03)">{wave_bars(70, 120, regions=regs, total=dur, base='rgba(255,255,255,.28)', env=R['env'])}{boxes}</div>
+          {axis(['0 s', f'{dur / 4:.1f} s', f'{dur / 2:.1f} s', f'{dur * .75:.1f} s', f'{dur} s'])}</div>""")
     st.write("")
     L, Rt = st.columns([1.9, 1], gap="large")
     with L:
-        rows = "".join(f'<div class="hr"></div><div class="row" style="padding:16px 0"><span style="width:34%;font-size:15px">{a} s to {b} s</span><span style="flex:1;font-size:15px">{t}</span><b style="color:#FFB547;font-size:15px">{c}%</b></div>' for a, b, t, c in d["regions"])
-        H(f"""<div class="card" style="padding-bottom:6px"><div class="row muted" style="font-size:13px;padding-bottom:12px"><span style="width:34%">Region</span><span style="flex:1">Type</span><span>Confidence</span></div>{rows}</div>""")
+        if d["regions"]:
+            rows = "".join(f'<div class="hr"></div><div class="row trow" style="padding:16px 0"><span style="width:34%;font-size:15px">{a} s to {b} s</span><span style="flex:1;font-size:15px">{t}</span><b style="color:#FFB547;font-size:15px">{c}%</b></div>' for a, b, t, c in d["regions"])
+        else:
+            rows = '<div class="hr"></div><div class="row" style="padding:16px 0"><span class="muted" style="font-size:15px">No edited regions were found.</span></div>'
+        H(f"""<div class="card" style="padding-bottom:6px"><div class="row muted trow" style="font-size:13px;padding-bottom:12px"><span style="width:34%">Region</span><span style="flex:1">Type</span><span>Confidence</span></div>{rows}</div>""")
     with Rt:
         H(score_panel("Chance the audio was edited", d["score"], d["risk"]))
-    H(meaning_card("Two short places may have been cut or repeated. The signs are not strong, so a person should listen to them."))
+    H(meaning_card(d["meaning"]))
 
 
 def module_emotion(R):
@@ -747,10 +1100,10 @@ def module_emotion(R):
     with L:
         rows = ""
         for k, (name, pct) in enumerate(E["groups"]):
-            top = k == 0
+            top = name == E["top"]
             fill = "#5EEAD4" if top else "rgba(150,130,200,.45)"
             line = '<div class="hr"></div>' if k else ""
-            rows += (f'{line}<div class="row" style="gap:18px;padding:13px 0"><span style="width:130px;font-size:15px;{"font-weight:600;color:#fff" if top else "color:#9FB0C9"}">{name}</span>'
+            rows += (f'{line}<div class="row" style="gap:18px;padding:13px 0"><span class="ename" style="width:130px;font-size:15px;{"font-weight:600;color:#fff" if top else "color:#9FB0C9"}">{name}</span>'
                      f'<div class="bar" style="flex:1;height:8px"><div style="width:{pct}%;height:8px;background:{fill}"></div></div>'
                      f'<b style="width:42px;text-align:right;font-size:15px;{"" if top else "color:#9FB0C9;font-weight:400"}">{pct}%</b></div>')
         H(f'<div class="card"><b style="font-size:16px">Tone group of the speaker</b><div style="margin-top:6px">{rows}</div></div>')
